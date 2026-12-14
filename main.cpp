@@ -24,7 +24,6 @@
 #include <time/rtime.h>
 
 #include <libretro.h>
-#include "libretro_link.h"
 #include "vmu.h"
 
 #ifdef _WIN32
@@ -269,7 +268,7 @@ static void linkPumpOutgoing(void)
       /* One horizon ahead of where this core stands, which is exactly what it
          will publish as safe_tick on the next rendezvous. A peer cannot have
          run past it, so the byte is never delivered into its past. */
-      link_iface.send(link_port, link_tick + LINK_HORIZON,
+      link_iface.send_msg(link_port, link_tick + LINK_HORIZON,
             RETRO_LINK_BROADCAST, payload, sizeof(payload));
    }
 }
@@ -284,7 +283,7 @@ static void linkDrainIncoming(void)
    byte     payload[8];
    size_t   len = sizeof(payload);
 
-   while(link_iface.recv(link_port, &tick, &from, payload, &len))
+   while(link_iface.recv_msg(link_port, &tick, &from, payload, &len))
    {
       if(len >= 2)
          vmu->serial->deliver((int)payload[0], payload[1]);
