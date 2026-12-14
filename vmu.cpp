@@ -441,7 +441,7 @@ void VMU::reset()
 /* A stamp so a state from a different build of the core is refused rather
    than read as though it matched. */
 #define VMU_STATE_MAGIC   0x564D5531u   /* "VMU1" */
-#define VMU_STATE_VERSION 1u
+#define VMU_STATE_VERSION 2u
 
 void VMU::serialize(VE_STATE &s)
 {

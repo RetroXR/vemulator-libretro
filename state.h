@@ -50,6 +50,7 @@ public:
       build, stops rather than reading on. */
    bool ok() const       { return !bad; }
    size_t used() const   { return pos; }
+   bool loading() const  { return mode == LOAD; }
 
    /* For a caller that has looked at what it read and does not like it. */
    void fail()           { bad = true; }

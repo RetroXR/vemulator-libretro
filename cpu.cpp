@@ -2008,8 +2008,13 @@ int VE_VMS_CPU::processInstruction(bool dbg)
 		//Handle interrupts
 		if(interruptLevel > 0) interruptLevel--;
 
-		int interruptReturned = interruptQueue.back();
-		interruptQueue.pop_back();
+		/* A RETI with no interrupt being serviced returns from nothing. */
+		int interruptReturned = 0;
+		if(!interruptQueue.empty())
+		{
+			interruptReturned = interruptQueue.back();
+			interruptQueue.pop_back();
+		}
 		
 		//printf("RETI %d\n", interruptReturned);
 
@@ -2174,4 +2179,33 @@ void VE_VMS_CPU::serialize(VE_STATE &s)
    s.b(IsHLE);
 
    PC = (size_t)pc;
+
+   /* The interrupts being serviced, innermost last, which RETI pops: a state
+      saved inside a handler needs them back. The innermost
+      CPU_STATE_INTERRUPTS are kept, which is deeper than interrupts nest, in
+      a block of fixed size so that every state is the same size. */
+   {
+      size_t   size  = interruptQueue.size();
+      unsigned depth = size > CPU_STATE_INTERRUPTS
+         ? CPU_STATE_INTERRUPTS : (unsigned)size;
+      int      saved[CPU_STATE_INTERRUPTS] = {0};
+      unsigned i;
+
+      for(i = 0; i < depth; i++)
+         saved[i] = interruptQueue[size - depth + i];
+
+      s.u32(depth);
+      for(i = 0; i < CPU_STATE_INTERRUPTS; i++)
+         s.i32(saved[i]);
+
+      if(s.loading())
+      {
+         if(depth > CPU_STATE_INTERRUPTS)
+         {
+            s.fail();
+            return;
+         }
+         interruptQueue.assign(saved, saved + depth);
+      }
+   }
 }

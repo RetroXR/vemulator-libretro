@@ -155,6 +155,9 @@ private:
     VE_VMS_INTERRUPTS *intHandler;
     
     std::vector<int> interruptQueue;
+
+    /* How many of interruptQueue's innermost entries a save state keeps. */
+    enum { CPU_STATE_INTERRUPTS = 16 };
     
     bool IsHLE;
 };
