@@ -1,0 +1,41 @@
+# Two VMUs copy a file with the BIOS's own file transfer, no console involved.
+# Console 0 holds one game, ARROW (4 blocks); console 1 is empty. Both open
+# file mode. Console 0 then walks to the file's Copy action and moves to Yes,
+# and the cable goes in while it waits at that prompt: entering file mode with
+# a peer already attached goes straight to "Waiting for data". Console 0
+# confirms, the BIOS sends the file 128 bytes at a time, and console 0 says
+# Copied. Console 1's flash must then hold the file and its directory entry.
+# The state is saved in the middle of a 128-byte block.
+# After that the cable is pulled and plugged back in, then console 1 is reset.
+#
+# Binds vmu (vemulator_libretro.so), src and blank (flash images made by
+# make_flash.py, src from Arrow.vms) and sys (a folder with the VMU BIOS
+# en1005-19991026-315-6208-05.bin).
+system sys
+console 0 core=vmu rom=src
+console 1 core=vmu rom=blank
+option 0 clock fixed
+option 1 clock fixed
+option 0 enable_flash_write disabled
+option 1 enable_flash_write disabled
+input 0 0 vmu_copy_c0.inp
+input 1 0 vmu_copy_c1.inp
+1140 checkpoint prompt
+1150 cable 0:0 1:0
+1260 checkpoint copying
+2050 save mid
+3400 checkpoint copied
+3400 expect 1 save 0 33
+3400 expect 1 save 1 4
+3400 expect 1 save 2 128
+3400 expect 1 save 512 65
+3400 expect 1 save 672 68
+3400 expect 1 save 1535 2
+3400 expect 1 save 129536 204
+3400 expect 1 save 129540 65
+3400 expect 1 save 129560 4
+3420 uncable 0:0
+3460 cable 0:0 1:0
+3500 reset 1
+3600 checkpoint reset
+3600 end

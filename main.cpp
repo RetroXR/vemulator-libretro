@@ -78,31 +78,65 @@ static bool flashWrite;
 static char romPath[4096];
 static char biosPath[4096];
 
-/* The cable to another VMU, hosted by the frontend. A frontend that does not
-   offer one leaves link_port NULL and the core runs exactly as it always has:
-   a VMU with nothing in its socket. */
+/* The cable to another VMU, hosted by the frontend through
+   RETRO_ENVIRONMENT_GET_LINK_INTERFACE. A frontend that does not offer one
+   leaves link_port NULL and the core runs exactly as it always has: a VMU with
+   nothing in its socket. */
 static struct retro_link_interface link_iface;
 static retro_link_port_t          *link_port;
-static uint64_t                    link_tick;
-static uint64_t                    link_safe;
 
-/* What this core calls a tick. The VMU's RC oscillator divided by 12, which is
-   what OCR selects out of reset and the rate retro_run counts cycles at. A
-   guest that reprograms OCR changes the real rate and this declared one does
-   not follow it -- harmless while both ends of a cable are VMUs booted the
-   same way, since the frontend only uses it to convert between peers' units. */
-#define LINK_CLOCK_RATE 50000
+/* Ticks of emulated time, LINK_CLOCK_RATE a second.
+ *
+ * retro_run covers one 60th of a second, in which this core runs the CPU's
+ * clock over 60, rounded down: 833 cycles on the 600kHz RC oscillator over 12,
+ * 1666 over 6, and 45 or 91 on the 32768Hz quartz over 12 or 6. A tick is the
+ * 60th of a second over the least common multiple of those, so every cycle of
+ * every clock OCR can select is a whole number of ticks and a retro_run is
+ * always LINK_SPAN of them, whichever clock the guest picks. */
+#define LINK_SPAN       974610u
+#define LINK_CLOCK_RATE ((uint64_t)LINK_SPAN * FPS)
 
-/* How far ahead of itself this core promises not to originate a transfer.
-   Traded against fidelity: larger means fewer rendezvous and more emulated
-   delay before a byte lands. An eighth of a frame is a couple of milliseconds
-   of emulated time, far below the millisecond-scale gaps between bytes the
-   BIOS leaves. */
-#define LINK_HORIZON (LINK_CLOCK_RATE / FPS / 8)
+/* How far ahead of itself this core promises not to originate a transfer:
+   a 128th of a frame, about six cycles of the 50kHz clock. A byte is answered
+   at its landing, and the answer lands at most two horizons after the byte
+   left, which has to be inside the wait serial.cpp gives a reply: four byte
+   times, 64 cycles at the fastest SBR. */
+#define LINK_HORIZON (LINK_SPAN / 128)
 
 /* Peers whose protocol_id differs are never cabled to each other, which is
    what keeps this core off other machines' cables. */
-#define LINK_PROTOCOL_ID "vmu-sio"
+#define LINK_PROTOCOL_ID RETRO_LINK_PROTOCOL_VMU_SIO
+
+/* Bytes taken off the bus that have not landed yet. */
+#define LINK_PENDING_MAX 64
+
+struct link_pending
+{
+   uint64_t tick;
+   byte     iface;
+   byte     value;
+};
+
+/* Where the core stands on the link's clock (link_tick, past the last grant
+   or frame end by up to a cycle), its promise, the tick of the last frame
+   edge, the local tick last published, the latest grant, the part of a tick
+   the last cycle left over, and what is waiting to land. All of it is in the
+   save state. */
+static uint64_t            link_tick;
+static uint64_t            link_safe;
+static uint64_t            link_edge;
+static uint64_t            link_pos;
+static uint64_t            link_grant = RETRO_LINK_UNBOUNDED;
+static uint32_t            link_acc;
+static struct link_pending link_pending_q[LINK_PENDING_MAX];
+static unsigned            link_pending_count;
+
+static const struct retro_link_port_info link_port_info = {
+   0, LINK_PROTOCOL_ID, "Serial port", LINK_CLOCK_RATE, 2, 0, 0
+};
+static const struct retro_link_port_info *const link_port_list[] = {
+   &link_port_info, NULL
+};
 
 /* Known dump names for the two VMU BIOS revisions, plus the plain names a
    user is likely to give them. The first one present in the system
@@ -199,15 +233,12 @@ static bool loadBIOS(void)
    return false;
 }
 
-/* Join the frontend's link bus (libretro/RetroArch#19454), if it has one and
- * the user wants it. */
+/* Join the frontend's link bus, if it has one and the user wants it. */
 static void linkAttach(void)
 {
    struct retro_variable var = {0};
 
    link_port = NULL;
-   link_tick = 0;
-   link_safe = 0;
 
    var.key = "serial_link";
    if(environment_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var)
@@ -215,8 +246,11 @@ static void linkAttach(void)
       return;
 
    memset(&link_iface, 0, sizeof(link_iface));
+   link_iface.interface_version = RETRO_LINK_INTERFACE_VERSION;
+   link_iface.ports             = link_port_list;
 
-   if(!environment_cb(RETRO_ENVIRONMENT_GET_LINK_INTERFACE, &link_iface))
+   if(!environment_cb(RETRO_ENVIRONMENT_GET_LINK_INTERFACE, &link_iface)
+         || link_iface.interface_version < 1)
    {
       log_cb(RETRO_LOG_INFO,
             "[VeMUlator] frontend hosts no link bus, serial port left empty\n");
@@ -231,6 +265,13 @@ static void linkAttach(void)
       return;
    }
 
+   link_edge          = link_tick;
+   link_pos           = link_tick;
+   link_grant         = RETRO_LINK_UNBOUNDED;
+   link_pending_count = 0;
+   if(link_safe < link_tick)
+      link_safe = link_tick;
+
    log_cb(RETRO_LOG_INFO, "[VeMUlator] attached to the link bus as \"%s\"\n",
          LINK_PROTOCOL_ID);
 }
@@ -244,10 +285,8 @@ static void linkDetach(void)
    link_port = NULL;
 }
 
-/* Hand the bus anything the VMU clocked out since the last look. Stamped at
-   the published horizon rather than the cycle the eighth edge fell on, which
-   is what makes the promise in safe_tick true, at the cost of up to a horizon
-   of emulated delay on a byte. */
+/* Hand the bus anything the VMU clocked out since the last look, stamped at
+   the promise, or where the CPU is if that is later. */
 static void linkPumpOutgoing(void)
 {
    int  iface;
@@ -255,7 +294,8 @@ static void linkPumpOutgoing(void)
 
    while(vmu->serial->takeOutgoing(&iface, &value))
    {
-      byte payload[2];
+      byte     payload[2];
+      uint64_t stamp = link_tick > link_safe ? link_tick : link_safe;
 
       /* The cable crosses. Two VMUs clip together face to face, so one unit's
          connector is the mirror of the other's and SIO0 lands on the peer's
@@ -265,119 +305,241 @@ static void linkPumpOutgoing(void)
       payload[0] = (byte)(iface ^ 1);
       payload[1] = value;
 
-      /* One horizon ahead of where this core stands, which is exactly what it
-         will publish as safe_tick on the next rendezvous. A peer cannot have
-         run past it, so the byte is never delivered into its past. */
-      link_iface.send_msg(link_port, link_tick + LINK_HORIZON,
-            RETRO_LINK_BROADCAST, payload, sizeof(payload));
+      link_iface.send_msg(link_port, stamp, RETRO_LINK_BROADCAST,
+            payload, sizeof(payload));
    }
 }
 
-/* Take everything waiting for us. A bit-accurate model would hold each byte
-   until the clock reached the tick it carries; this one delivers on arrival,
-   which can be slightly early but is never late. */
+/* Take what the bus hands over: messages whose landing tick is below the
+   grant. They wait in link_pending_q for the clock to reach that tick. The bus
+   gives them in landing order, so the queue stays in it. */
 static void linkDrainIncoming(void)
 {
    uint64_t tick;
    unsigned from;
    byte     payload[8];
-   size_t   len = sizeof(payload);
+   size_t   len;
 
-   while(link_iface.recv_msg(link_port, &tick, &from, payload, &len))
+   while(link_pending_count < LINK_PENDING_MAX)
    {
-      if(len >= 2)
-         vmu->serial->deliver((int)payload[0], payload[1]);
-
       len = sizeof(payload);
-   }
-}
-
-/* Run one frame's worth of cycles, rendezvousing with the peer as often as the
-   bus makes us. Falls back to a straight run when nothing is cabled. */
-static void linkRunFrame(unsigned cyclesPassed)
-{
-   uint64_t target = link_tick + cyclesPassed;
-   unsigned peers  = 0;
-   int      stalls = 0;
-
-   if(link_iface.peers(link_port, &peers) < 0 || peers < 2)
-   {
-      /* Nothing on the other end. Still advance the tick so a peer that
-         arrives later does not find us in the distant past. */
-      unsigned i;
-
-      vmu->serial->setCabled(false);
-      vmu->linkConnectorBits = 0;
-
-      for(i = 0; i < cyclesPassed; i++)
-         vmu->runCycle();
-
-      link_tick = target;
-      link_safe = target;
-      return;
-   }
-
-   vmu->serial->setCabled(true);
-
-   /* Connector pin 6, which is how software notices a peer is there at all,
-      and what it checks before going near the serial port. */
-   vmu->linkConnectorBits = 0x08;
-
-   while(link_tick < target)
-   {
-      uint32_t wake  = RETRO_LINK_WAKE_NONE;
-      uint64_t step  = link_tick + LINK_HORIZON;
-      uint64_t grant;
-
-      /* One horizon, never the whole frame. advance() blocks until the whole
-         request can be granted and a peer only promises a horizon past where
-         it stands, so two cores that each asked for a frame would deadlock,
-         each waiting for the other to promise a frame it cannot promise
-         without first running. A horizon at a time makes them leapfrog. */
-      if(step > target)
-         step = target;
-
-      linkDrainIncoming();
-
-      link_safe = step;
-      grant     = link_iface.advance(link_port, link_tick, link_safe,
-            step, &wake);
-
-      if(grant == RETRO_LINK_UNBOUNDED || grant > step)
-         grant = step;
-
-      if(grant <= link_tick)
+      if(!link_iface.recv_msg(link_port, &tick, &from, payload, &len))
       {
-         /* No ground given. That is normal when a peer woke us to hand over a
-            message, and the next pass will pick it up -- but a frontend that
-            keeps saying no must not wedge the emulation thread. */
-         if(wake & RETRO_LINK_WAKE_DETACHED)
+         if(len == 0)
             break;
-
-         if(wake == RETRO_LINK_WAKE_NONE && ++stalls > 64)
-            break;
-
+         /* Longer than any message of ours: drop it. */
+         link_iface.recv_msg(link_port, NULL, NULL, NULL, NULL);
          continue;
       }
 
-      stalls = 0;
+      if(len != 2)
+         continue;
 
-      while(link_tick < grant)
+      link_pending_q[link_pending_count].tick  = tick;
+      link_pending_q[link_pending_count].iface = payload[0];
+      link_pending_q[link_pending_count].value = payload[1];
+      link_pending_count++;
+   }
+}
+
+/* Deliver every byte whose landing tick the clock has reached. */
+static void linkApplyDue(void)
+{
+   unsigned n = 0, i;
+
+   while(n < link_pending_count && link_pending_q[n].tick <= link_tick)
+   {
+      vmu->serial->deliver((int)link_pending_q[n].iface,
+            link_pending_q[n].value);
+      n++;
+   }
+
+   if(!n)
+      return;
+
+   for(i = n; i < link_pending_count; i++)
+      link_pending_q[i - n] = link_pending_q[i];
+   link_pending_count -= n;
+}
+
+/* Publish local and promise, ask for request, take the grant and drain. */
+static void linkAdvance(uint64_t local, uint64_t request)
+{
+   uint32_t wake = RETRO_LINK_WAKE_NONE;
+   uint64_t grant;
+
+   if(link_safe < local)
+      link_safe = local;
+   if(request > link_safe)
+      request = link_safe;
+   if(request < local)
+      request = local;
+   link_pos = local;
+
+   grant = link_iface.advance(link_port, local, link_safe, request, &wake);
+   link_grant = (wake & RETRO_LINK_WAKE_DETACHED) ? RETRO_LINK_UNBOUNDED : grant;
+
+   linkDrainIncoming();
+}
+
+/* One CPU cycle, and the ticks it covers. */
+static void linkStep(void)
+{
+   unsigned cycles = (unsigned)(vmu->cpu->getCurrentFrequency() / FPS);
+
+   if(cycles == 0)
+      cycles = 1;
+
+   linkApplyDue();
+   vmu->runCycle();
+
+   link_acc  += LINK_SPAN;
+   link_tick += link_acc / cycles;
+   link_acc  %= cycles;
+
+   linkPumpOutgoing();
+}
+
+/* One retro_run on the link: exactly LINK_SPAN ticks, from the last frame
+   edge. The CPU never runs past a grant except to finish the cycle it is in,
+   which then counts as stopped at the grant and carries over, and the frame
+   end is published only once a grant has reached it. */
+static void linkRunFrame(void)
+{
+   uint64_t frame_end = link_edge + LINK_SPAN;
+   unsigned peers     = 0;
+   bool     cabled;
+
+   /* The frame-start advance, asking for nothing. */
+   link_grant = RETRO_LINK_UNBOUNDED;
+   linkAdvance(link_edge, link_edge);
+
+   /* Membership changes only at a frame edge, so this is where it is read. */
+   cabled = link_iface.peers(link_port, &peers) >= 0 && peers >= 2;
+   vmu->serial->setCabled(cabled);
+
+   /* Connector pin 6, which is how software notices a peer is there at all,
+      and what it checks before going near the serial port. */
+   vmu->linkConnectorBits = cabled ? 0x08 : 0;
+
+   /* The last cycle can carry the clock past the frame end while the grant
+      is still short of it. The frame end is not published until a grant
+      reaches it: a peer may yet send a byte stamped before it, and it has to
+      land at its stamp, not at an edge this end published early. */
+   while(link_tick < frame_end
+         || (link_grant != RETRO_LINK_UNBOUNDED && link_grant < frame_end))
+   {
+      uint64_t bound;
+
+      if(link_grant != RETRO_LINK_UNBOUNDED && link_tick < link_grant)
+         bound = link_grant;
+      else
       {
-         vmu->runCycle();
-         link_tick++;
+         uint64_t local = link_tick;
+         uint64_t step;
+
+         if(link_grant != RETRO_LINK_UNBOUNDED && local > link_grant)
+            local = link_grant;
+         if(local < link_pos)
+            local = link_pos;
+
+         step = local + LINK_HORIZON;
+         if(link_safe < step)
+            link_safe = step;
+         if(step > frame_end)
+            step = frame_end;
+
+         linkAdvance(local, step);
+         bound = link_grant == RETRO_LINK_UNBOUNDED ? frame_end : link_grant;
       }
 
-      linkPumpOutgoing();
+      if(bound > frame_end)
+         bound = frame_end;
+
+      while(link_tick < bound)
+         linkStep();
    }
 
-   /* A grant may have fallen short of the frame. Let the machine finish it
-      anyway so video and audio keep their cadence; the tick stays honest. */
-   while(link_tick < target)
+   /* The frame-end publish: local and request both the frame-end tick. */
+   linkAdvance(frame_end, frame_end);
+   link_edge = frame_end;
+}
+
+/* The link's half of a save state, after the machine's: a fixed size, so that
+   retro_serialize_size does not change, little-endian whatever the host. */
+#define LINK_STATE_MAGIC   0x4b4e4c56u /* "VLNK" */
+#define LINK_STATE_VERSION 1u
+#define LINK_STATE_SIZE    (4 + 4 + 8 * 5 + 4 + 4 + LINK_PENDING_MAX * 10)
+
+static byte *linkPut(byte *p, uint64_t v, unsigned bytes)
+{
+   unsigned i;
+   for(i = 0; i < bytes; i++)
+      *p++ = (byte)(v >> (8 * i));
+   return p;
+}
+
+static const byte *linkGet(const byte *p, uint64_t *v, unsigned bytes)
+{
+   unsigned i;
+   *v = 0;
+   for(i = 0; i < bytes; i++)
+      *v |= (uint64_t)*p++ << (8 * i);
+   return p;
+}
+
+static void linkSave(byte *p)
+{
+   unsigned i;
+
+   memset(p, 0, LINK_STATE_SIZE);
+   p = linkPut(p, LINK_STATE_MAGIC, 4);
+   p = linkPut(p, LINK_STATE_VERSION, 4);
+   p = linkPut(p, link_tick, 8);
+   p = linkPut(p, link_safe, 8);
+   p = linkPut(p, link_edge, 8);
+   p = linkPut(p, link_pos, 8);
+   p = linkPut(p, link_grant, 8);
+   p = linkPut(p, link_acc, 4);
+   p = linkPut(p, link_pending_count, 4);
+   for(i = 0; i < link_pending_count; i++)
    {
-      vmu->runCycle();
-      link_tick++;
+      p = linkPut(p, link_pending_q[i].tick, 8);
+      p = linkPut(p, link_pending_q[i].iface, 1);
+      p = linkPut(p, link_pending_q[i].value, 1);
    }
+}
+
+static bool linkLoad(const byte *p)
+{
+   uint64_t magic, version, acc, count, v;
+   unsigned i;
+
+   p = linkGet(p, &magic, 4);
+   p = linkGet(p, &version, 4);
+   if(magic != LINK_STATE_MAGIC || version != LINK_STATE_VERSION)
+      return false;
+
+   p = linkGet(p, &link_tick, 8);
+   p = linkGet(p, &link_safe, 8);
+   p = linkGet(p, &link_edge, 8);
+   p = linkGet(p, &link_pos, 8);
+   p = linkGet(p, &link_grant, 8);
+   p = linkGet(p, &acc, 4);
+   p = linkGet(p, &count, 4);
+   if(count > LINK_PENDING_MAX)
+      count = 0;
+   link_acc           = (uint32_t)acc;
+   link_pending_count = (unsigned)count;
+   for(i = 0; i < link_pending_count; i++)
+   {
+      p = linkGet(p, &link_pending_q[i].tick, 8);
+      p = linkGet(p, &v, 1);
+      link_pending_q[i].iface = (byte)v;
+      p = linkGet(p, &v, 1);
+      link_pending_q[i].value = (byte)v;
+   }
+   return true;
 }
 
 RETRO_API void retro_set_environment(retro_environment_t env)
@@ -648,7 +810,7 @@ RETRO_API void retro_run(void)
 #endif
 
 	if(link_port)
-		linkRunFrame(cyclesPassed);
+		linkRunFrame();
 	else
 		for(i = 0; i < cyclesPassed; i++)
 			vmu->runCycle();
@@ -673,23 +835,40 @@ RETRO_API size_t retro_serialize_size(void)
    if(!vmu)
       return 0;
 
-   return vmu->serializeSize();
+   return vmu->serializeSize() + LINK_STATE_SIZE;
 }
 
 RETRO_API bool retro_serialize(void *data, size_t size)
 {
+   size_t machine;
+
    if(!vmu || !data)
       return false;
 
-   return vmu->saveState(data, size);
+   machine = vmu->serializeSize();
+   if(size < machine + LINK_STATE_SIZE || !vmu->saveState(data, machine))
+      return false;
+
+   linkSave((byte *)data + machine);
+   return true;
 }
 
 RETRO_API bool retro_unserialize(const void *data, size_t size)
 {
+   size_t machine;
+
    if(!vmu || !data)
       return false;
 
-   return vmu->loadState(data, size);
+   machine = vmu->serializeSize();
+   if(!vmu->loadState(data, size))
+      return false;
+
+   /* A state from before the link was saved has none: the link carries on
+      from where it stands. */
+   if(size >= machine + LINK_STATE_SIZE)
+      linkLoad((const byte *)data + machine);
+   return true;
 }
 
 RETRO_API void retro_cheat_reset(void) { }

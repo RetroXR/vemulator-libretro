@@ -91,11 +91,19 @@ bank 2 is never written, so the strip just stays blank there.
 
 Two VMUs joined by their connectors talk over the LC86K's synchronous serial
 channels, SIO0 and SIO1. The core emulates those channels and carries the
-bytes over the frontend-hosted link bus
-([libretro/RetroArch#19454](https://github.com/libretro/RetroArch/pull/19454)),
-so two instances of this core running in one frontend can reach each other.
-The `Serial link to another VMU` core option turns it off. A frontend that
-hosts no link bus leaves the socket empty and nothing changes.
+bytes over the frontend's link bus (`RETRO_ENVIRONMENT_GET_LINK_INTERFACE`,
+link interface v1, protocol `vmu-sio`), so two instances of this core running
+in one frontend can reach each other. The `Serial link to another VMU` core
+option turns it off. A frontend that hosts no link bus leaves the socket empty
+and nothing changes.
+
+A tick on the link is a 58476600th of a second, so that every cycle of every
+clock `OCR` can select is a whole number of ticks and a `retro_run` is always
+974610 of them. A byte is stamped where the CPU stands, or at the core's
+promise if that is later, and is handed to the peer's serial port at that
+tick, not when it happens to arrive, so two linked VMUs run the same however
+the frontend schedules them. The promise is a 128th of a frame ahead, which
+keeps a reply inside the time the sender waits for one.
 
 The channels are modelled a byte at a time rather than a bit at a time -- see
 the header comment in `serial.h` for exactly what that does and does not buy.
@@ -218,11 +226,13 @@ sender then says `Copied`.
 ## Save states
 
 The core serializes, so a frontend can snapshot, rewind and run it netplayed.
-A state is 134001 bytes, 128KB of which is the flash.
+A state is 134765 bytes, 128KB of which is the flash, and the last 696 of which
+are the link: its tick, its promise and grant, and bytes taken off the bus that
+have not landed yet.
 
 It carries RAM and both its banks, the display banks, the flash, the CPU, both
-timers, the base timer, the interrupt lines, the pulse generator and the
-serial channels, plus what the machine itself holds: the prescaler, the clock
+timers, the base timer, the interrupt lines and the interrupts being serviced,
+the pulse generator and the serial channels, plus what the machine itself holds: the prescaler, the clock
 `OCR` settled on, the connector. It leaves out ROM, which the BIOS fills at
 load and nothing writes afterwards, and the frame buffer, which is redrawn
 from XRAM every frame. States are stamped, and one of the wrong size or from
