@@ -195,12 +195,12 @@ jobs:
           path: vemulator_libretro${{ matrix.suffix }}.so.zip
           if-no-files-found: error
 
-  # Both architectures on one Apple Silicon runner, with the flags libretro's
+  # Both architectures on one Intel runner, with the flags libretro's
   # own osx-arm64 CI template passes: the osx branch of the makefile only
   # applies a target triple and SDK when CROSS_COMPILE=1.
   macos:
     name: macOS ${{ matrix.arch }}
-    runs-on: macos-15
+    runs-on: macos-26-intel
     strategy:
       matrix:
         include:
