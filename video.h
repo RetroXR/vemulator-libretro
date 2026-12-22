@@ -33,6 +33,9 @@ public:
     /* The icon strip under the picture. Written straight after the 48x32
        frame, so the buffer needs SCREEN_HEIGHT_ICONS rows. */
     void drawIcons(uint16_t *buffer);
+
+    /* Whether the BIOS has icon i lit: 0 file, 1 game, 2 clock, 3 flash. */
+    bool iconLit(int i);
     
 private:
 	VE_VMS_RAM *ram;

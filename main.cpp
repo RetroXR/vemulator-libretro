@@ -55,18 +55,63 @@ struct retro_variable options[6] = {
    {"enable_flash_write", "Enable flash write (.bin, requires restart); enabled|disabled"},
    {"bios", "BIOS (requires restart); auto|american|japanese|disabled"},
    {"serial_link", "Serial link to another VMU; enabled|disabled"},
-   {"icon_row", "Icon row (requires restart); enabled|disabled"},
+   {"icon_row", "Icons (requires restart); drawn|led|disabled"},
    {"clock", "Clock at power-on (requires restart); system|fixed"},
    { NULL, NULL }
 };
 
-/* Drawing the icon strip makes the frame taller than 48x32, so this is read
-   once, when the geometry is settled, and not changed under the frontend. */
+/* Where the four icons go: into a strip under the picture, or to the frontend
+   as LEDs 0 to 3 (file, game, clock, flash) so it can draw its own. Drawing
+   the strip makes the frame taller than 48x32, so this is read once, when the
+   geometry is settled, and not changed under the frontend. */
 static bool iconRow = true;
+static bool iconLeds;
+
+static retro_set_led_state_t set_led_state_cb;
+/* What each LED was last set to, or -1 before the first. */
+static int ledState[ICON_COUNT] = { -1, -1, -1, -1 };
 
 static unsigned screenHeight(void)
 {
    return iconRow ? SCREEN_HEIGHT_ICONS : SCREEN_HEIGHT;
+}
+
+static void setLed(int led, int state)
+{
+   if(ledState[led] == state)
+      return;
+   ledState[led] = state;
+   set_led_state_cb(led, state);
+}
+
+static void readIconOption(void)
+{
+   struct retro_variable var = {0};
+   struct retro_led_interface led = {0};
+
+   iconRow  = true;
+   iconLeds = false;
+
+   /* Anything else, the "enabled" of older builds included, is drawn. */
+   var.key = "icon_row";
+   if(!environment_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) || !var.value)
+      return;
+
+   if(!strcmp(var.value, "disabled"))
+      iconRow = false;
+   else if(!strcmp(var.value, "led"))
+   {
+      if(environment_cb(RETRO_ENVIRONMENT_GET_LED_INTERFACE, &led)
+            && led.set_led_state)
+      {
+         set_led_state_cb = led.set_led_state;
+         iconRow          = false;
+         iconLeds         = true;
+      }
+      else
+         log_cb(RETRO_LOG_WARN,
+               "[VeMUlator] frontend has no LED interface, drawing the icons\n");
+   }
 }
 
 static VMU *vmu;
@@ -634,12 +679,7 @@ RETRO_API void retro_get_system_info(struct retro_system_info *info)
 
 RETRO_API void retro_get_system_av_info(struct retro_system_av_info *info)
 {
-	{
-	   struct retro_variable var = {0};
-	   var.key = "icon_row";
-	   if(environment_cb(RETRO_ENVIRONMENT_GET_VARIABLE, &var) && var.value)
-	      iconRow = strcmp(var.value, "disabled") != 0;
-	}
+	readIconOption();
 
 	info->geometry.base_width   = SCREEN_WIDTH;
 	info->geometry.base_height  = screenHeight();
@@ -819,6 +859,10 @@ RETRO_API void retro_run(void)
 	vmu->video->drawFrame(frameBuffer);
 	if(iconRow)
 		vmu->video->drawIcons(frameBuffer);
+	/* The LCD being off puts the icons out with the picture. */
+	if(iconLeds)
+		for(i = 0; i < ICON_COUNT; i++)
+			setLed(i, (vmu->ram->readByte_RAW(MCR) & 8) && vmu->video->iconLit(i));
 	if(vmu->ram->readByte_RAW(MCR) & 8)
       video_cb(frameBuffer, SCREEN_WIDTH, screenHeight(), SCREEN_WIDTH * 2);
 	
@@ -959,7 +1003,18 @@ RETRO_API bool retro_load_game_special(unsigned game_type, const struct retro_ga
 
 RETRO_API void retro_unload_game(void)
 {
+	unsigned i;
+
 	linkDetach();
+
+	/* Leave nothing lit, and report every LED afresh for the next game. */
+	if(iconLeds)
+		for(i = 0; i < ICON_COUNT; i++)
+			setLed(i, 0);
+	for(i = 0; i < ICON_COUNT; i++)
+		ledState[i] = -1;
+	iconLeds = false;
+
 	vmu->reset();
 }
 

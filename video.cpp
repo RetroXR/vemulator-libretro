@@ -143,11 +143,17 @@ void VE_VMS_VIDEO::drawFrame(uint16_t *buffer)
 
 }
 
+/* XRAM bank 2 holds one byte per segment at 0x181, set by the BIOS. */
+bool VE_VMS_VIDEO::iconLit(int i)
+{
+   return ram->readByteXRAM(0x181 + i, 2) != 0x00;
+}
+
 /* Called separately from drawFrame, not by it: this writes past the 48x32
    picture, so only a caller that asked for the taller frame should call it.
  *
- * XRAM bank 2 holds one byte per segment at 0x181, set by the BIOS. Nothing
- * writes that bank under high level emulation, so the strip stays blank. */
+ * Nothing writes XRAM bank 2 under high level emulation, so the strip stays
+ * blank there. */
 void VE_VMS_VIDEO::drawIcons(uint16_t *buffer)
 {
    int i, ox, oy;
@@ -161,7 +167,7 @@ void VE_VMS_VIDEO::drawIcons(uint16_t *buffer)
       const byte *icon = ICONS[i];
       int left = i * ICON_WIDTH;
 
-      if(ram->readByteXRAM(0x181 + i, 2) == 0x00)
+      if(!iconLit(i))
          continue;
 
       for(oy = 0; oy < ICON_ROWS; oy++)

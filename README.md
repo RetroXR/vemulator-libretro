@@ -82,10 +82,30 @@ would mean scaling the whole output, since the picture and the strip share one
 raster.
 
 Because the icons are their own segments rather than part of the picture,
-showing them makes the frame **48x44 instead of 48x32**. The `Icon row` core
-option turns them off and puts the frame back to 48x32 for anything that wants
-the old geometry. Nothing lights them under high level emulation, where XRAM
-bank 2 is never written, so the strip just stays blank there.
+drawing them makes the frame **48x44 instead of 48x32**. The `Icons` core
+option (`icon_row`) says where they go:
+
+| Value | Frame | Icons |
+| --- | --- | --- |
+| `drawn` (default) | 48x44 | drawn in the strip above |
+| `led` | 48x32 | reported to the frontend as LEDs, for it to draw |
+| `disabled` | 48x32 | none |
+
+With `led` they go through `RETRO_ENVIRONMENT_GET_LED_INTERFACE`, and
+`set_led_state` is called whenever one changes:
+
+| LED | Icon |
+| --- | --- |
+| 0 | File |
+| 1 | Game |
+| 2 | Clock |
+| 3 | Flash |
+
+They all go out with the LCD when the VMU sleeps, and when the game is
+unloaded. A frontend with no LED interface gets the drawn strip instead.
+
+Nothing lights the icons under high level emulation, where XRAM bank 2 is never
+written, so they stay blank there either way.
 
 ## Serial link (VMU to VMU)
 

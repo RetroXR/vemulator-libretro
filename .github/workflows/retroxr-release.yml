@@ -273,7 +273,8 @@ jobs:
           Over the stock buildbot build this is a VMU that behaves like one:
 
           * it boots the real VMU BIOS, and draws the four icons under the
-            picture;
+            picture, or reports them to the frontend as LEDs 0 to 3 (the `Icons`
+            option);
           * the flash is exposed as save RAM, so what a game writes survives;
           * two VMUs link over the serial cable, full duplex, which is what
             Chao Adventure's BATTLE and MATING exchange;
